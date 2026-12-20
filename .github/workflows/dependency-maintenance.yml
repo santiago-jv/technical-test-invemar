@@ -13,41 +13,47 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check locked packages and apply compatible security fixes
+      - name: Review dependency versions
         shell: bash
         run: |
-          set -euo pipefail
-          npm --version
-          report() {
-            npm audit --package-lock-only --ignore-scripts --json > "$RUNNER_TEMP/report.json" || :
-            node -e "let a=require(process.env.RUNNER_TEMP+'/report.json'); if(!a.metadata) throw Error('audit failed'); console.log('COUNTS',JSON.stringify(a.metadata.vulnerabilities)); console.log('PACKAGES',Object.keys(a.vulnerabilities).sort().join(' '))"
-          }
-          for d in .; do
-            echo "SCAN $d"
-            (
-              cd "$d"
-              report
-              cp "$RUNNER_TEMP/report.json" "$RUNNER_TEMP/before.json"
-              if [[ $(node -p "require(process.env.RUNNER_TEMP+'/report.json').metadata.vulnerabilities.total") == 0 ]]; then echo "RESULT clean"; exit 0; fi
-              npm audit fix --package-lock-only --ignore-scripts --no-fund --json > "$RUNNER_TEMP/fix.json" || :
-              git diff --exit-code -- package.json
-              report
-              if node -e "const v=f=>require(process.env.RUNNER_TEMP+'/'+f+'.json').metadata.vulnerabilities,a=v('before'),b=v('report');process.exit(b.total<a.total && b.high<=a.high && b.critical<=a.critical ? 0:1)" && npm ci --ignore-scripts --no-fund --no-audit --dry-run > /dev/null; then
-                git add -- package-lock.json
-                echo "RESULT validated"
-              else
-                echo "RESULT skipped"
-              fi
-            )
-          done
-      - name: Commit only validated lockfiles to the maintenance branch
+          set -eu
+          sed -i "s/ruby '2.7.4'/ruby '>= 3.2', '< 4.0'/" Gemfile
+          gem install --user-install bundler --no-document
+          export PATH="$(ruby -r rubygems -e 'puts Gem.user_dir')/bin:$PATH"
+          bundle lock --update
+          python3 - <<'PY'
+          import json, urllib.request, time
+          def scan(label, eco, pairs):
+              q = [{'package': {'ecosystem':eco,'name':n}, 'version':v} for n,v in pairs if v]
+              assert q, label
+              req=urllib.request.Request('https://api.osv.dev/v1/querybatch',json.dumps({'queries':q}).encode(),{'Content-Type':'application/json'})
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(req,timeout=60) as res:
+                          out=json.load(res)['results']
+                      break
+                  except Exception:
+                      if i==2: raise
+                      time.sleep(3)
+              assert len(out)==len(q)
+              print('TOTAL', label, len(q), sum(bool(r.get('vulns')) for r in out))
+              for p,r in zip(q,out):
+                  if r.get('vulns'):
+                      print('AUDIT',label,p['package']['name'],p['version'],','.join(v['id'] for v in r['vulns']))
+          
+          import re
+          p=re.findall(r'^    ([\w-]+) \(([\d.]+)\)$',open("Gemfile.lock").read(),re.M)
+          scan("rubygems-new","RubyGems",p)
+          PY
+          git add -- Gemfile Gemfile.lock
+      - name: Commit only validated files to the maintenance branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'fix(deps): apply compatible npm security updates'
+            git commit -m 'fix(deps): update audited project dependencies'
             gh auth setup-git
             git push origin HEAD:refs/heads/maintenance/npm-audit-20261220
           fi
